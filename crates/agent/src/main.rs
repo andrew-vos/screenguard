@@ -201,6 +201,17 @@ async fn main() -> Result<()> {
         std::process::exit(crate::dbus::lock_cinnamon_as_current_user().await);
     }
 
+    // Handle --silence-media: pause all MPRIS players (Firefox, VLC, etc.) on the user's
+    // session bus and mute their audio sink while locked. Exit 10 if newly muted by us.
+    if args.get(1).map(String::as_str) == Some("--silence-media") {
+        std::process::exit(crate::dbus::silence_media_as_current_user().await);
+    }
+
+    // Handle --unsilence-media: unmute the user's audio sink when a lock we muted is lifted.
+    if args.get(1).map(String::as_str) == Some("--unsilence-media") {
+        std::process::exit(crate::dbus::unsilence_media_as_current_user().await);
+    }
+
     // Handle --notify <summary> <body> [previous-id] [normal|critical] [sound]: send a desktop notification as the
     // current user (closing the previous one first), print its id (the last line of
     // stdout) and exit. The agent spawns

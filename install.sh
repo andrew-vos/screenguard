@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ── config ────────────────────────────────────────────────────────────────────
-REPO="adambie/screenguard"
+REPO="${SCREENGUARD_REPO:-adambie/screenguard}"
 RELEASES_URL="https://github.com/${REPO}/releases/latest/download"
 DEFAULT_INSTALL_DIR="/usr/local/bin"
 # For SteamOS and other systems where /usr/local is part of a read-only image (#76).
@@ -19,9 +19,11 @@ SYSTEMD_DIR="/etc/systemd/system"
 # to work, and never an autologin file: a refused autologin leaves some systems
 # on the boot screen with no way to log in.
 PAM_DIR="/etc/pam.d"
-# some systems keep their PAM files here instead (Plasma Login Manager on Arch)
+# some systems keep their PAM files here instead (Plasma Login Manager on Arch, GDM on Fedora 45+)
 PAM_VENDOR_DIR="/usr/lib/pam.d"
-LOGIN_CHECK_SERVICES="gdm-password sddm plasmalogin kde"
+LOGIN_CHECK_SERVICES="gdm-password gdm-switchable-auth sddm plasmalogin kde"
+SELINUX_DIR="/etc/selinux"
+SELINUX_LOGIN_MODULE="screenguard-login"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BOLD='\033[1m'; RESET='\033[0m'
@@ -194,9 +196,48 @@ add_login_check_line() {
         return 1
     fi
 }
+# Restores SELinux file labels after atomic rename / sed -i replacements (e.g.
+# /etc/nsswitch.conf has net_conf_t on Fedora, whereas a sed temp file gets etc_t).
+restore_selinux_context() {
+    command -v restorecon &>/dev/null || return 0
+    [[ -d ${SELINUX_DIR:-/etc/selinux} ]] || return 0
+    restorecon "$@" 2>/dev/null || true
+}
+# On SELinux systems (Fedora/RHEL), the display manager's PAM worker runs in
+# xdm_t and calls the agent (unconfined_service_t) over the system bus. Allow
+# that D-Bus call and reply explicitly so an enforcing policy never causes the
+# fail-open login script to silently let a locked child in.
+install_login_selinux() {
+    command -v semodule &>/dev/null || return 0
+    [[ -d ${SELINUX_DIR:-/etc/selinux} ]] || return 0
+    local tmpdir cil mod="${SELINUX_LOGIN_MODULE:-screenguard-login}"
+    tmpdir=$(mktemp -d) || return 0
+    cil="${tmpdir}/${mod}.cil"
+    {
+        echo "(allow xdm_t unconfined_service_t (dbus (send_msg)))"
+        echo "(allow unconfined_service_t xdm_t (dbus (send_msg)))"
+    } > "$cil"
+    if semodule -i "$cil" 2>/dev/null; then
+        info "Installed SELinux policy module (${mod})"
+    else
+        warn "Could not install SELinux policy module (${mod}), continuing"
+    fi
+    rm -rf "$tmpdir"
+}
+remove_login_selinux() {
+    command -v semodule &>/dev/null || return 0
+    [[ -d ${SELINUX_DIR:-/etc/selinux} ]] || return 0
+    local mod="${SELINUX_LOGIN_MODULE:-screenguard-login}"
+    if semodule -l 2>/dev/null | awk '{print $1}' | grep -qx "$mod"; then
+        if semodule -r "$mod" 2>/dev/null; then
+            info "Removed SELinux policy module (${mod})"
+        fi
+    fi
+}
 install_login_check() {
     local script="${INSTALL_DIR}/screenguard-may-login" service added=""
     write_login_check "$script" || { warn "Could not write ${script}, login screens left as they are"; return 0; }
+    restore_selinux_context "$script"
     for service in $LOGIN_CHECK_SERVICES; do
         local file="${PAM_DIR}/${service}" vendor="${PAM_VENDOR_DIR}/${service}" done_ok=0
         [[ -L $file ]] && continue
@@ -212,12 +253,14 @@ install_login_check() {
             add_login_check_line "$file" "$script" && done_ok=1
         fi
         if [[ $done_ok -eq 1 ]]; then
+            restore_selinux_context "$file"
             added+=" ${service}"
         else
             warn "Could not change ${file}, left as it is"
         fi
     done
     if [[ -n $added ]]; then
+        install_login_selinux
         info "A child with no time left is now refused at:${added}"
     else
         warn "No supported login screen found: a child with no time left is locked after logging in"
@@ -232,10 +275,12 @@ remove_login_check() {
             info "Removed ${PAM_DIR}/${service}"
         elif grep -qs 'screenguard-may-login' "${PAM_DIR}/${service}"; then
             sed -i '/screenguard-may-login/d' "${PAM_DIR}/${service}"
+            restore_selinux_context "${PAM_DIR}/${service}"
             info "Removed the login check from ${PAM_DIR}/${service}"
         fi
     done
     rm -f "${INSTALL_DIR}/screenguard-may-login"
+    remove_login_selinux
 }
 
 # Always read from /dev/tty so interactive prompts work when piped through curl.
@@ -481,6 +526,7 @@ if [[ $MODE == uninstall ]]; then
     if [[ -f "${CONFIG_DIR}/.nsswitch_hosts_orig" ]]; then
         orig_line=$(cat "${CONFIG_DIR}/.nsswitch_hosts_orig")
         sed -i "s|^hosts:.*|${orig_line}|" /etc/nsswitch.conf
+        restore_selinux_context /etc/nsswitch.conf
         rm -f "${CONFIG_DIR}/.nsswitch_hosts_orig"
         info "Restored /etc/nsswitch.conf hosts line"
     fi
@@ -614,6 +660,7 @@ if [[ $MODE == update ]]; then
             grep '^hosts:' /etc/nsswitch.conf > "${CONFIG_DIR}/.nsswitch_hosts_orig"
             sed -i -E 's/ resolve(\s+\[[^]]*\])?//' /etc/nsswitch.conf
             sed -i -E 's/  +/ /g' /etc/nsswitch.conf
+            restore_selinux_context /etc/nsswitch.conf
             info "Removed nss-resolve from /etc/nsswitch.conf (required for web filtering)"
         fi
         write_keep_list
@@ -1024,6 +1071,7 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
         sed -i -E 's/ resolve(\s+\[[^]]*\])?//' /etc/nsswitch.conf
         # Collapse any double-spaces left behind
         sed -i -E 's/  +/ /g' /etc/nsswitch.conf
+        restore_selinux_context /etc/nsswitch.conf
         info "Removed nss-resolve from /etc/nsswitch.conf (required for web filtering)"
     fi
 

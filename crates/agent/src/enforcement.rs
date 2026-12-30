@@ -165,9 +165,28 @@ const NOTICE_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Users without a password who were signed out and are not allowed again yet.
 static SIGNED_OUT: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
 
+/// Users whose screen lock has actually been sent (past any pre-lock warning delay),
+/// so an immediate unlock event on the session bus can snap the lock back right away
+/// without cutting the pre-lock courtesy warning short.
+static ENFORCED_LOCKS: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
+
+pub fn is_lock_enforced(uid: u32) -> bool {
+    ENFORCED_LOCKS.lock().expect("not poisoned").contains(&uid)
+}
+
+pub fn set_lock_enforced(uid: u32, enforced: bool) {
+    let mut locks = ENFORCED_LOCKS.lock().expect("not poisoned");
+    if enforced {
+        locks.insert(uid);
+    } else {
+        locks.remove(&uid);
+    }
+}
+
 /// The user may use the computer again: the next sign-out gets the full grace period.
 pub fn forget_sign_out(uid: u32) {
     SIGNED_OUT.lock().expect("not poisoned").remove(&uid);
+    set_lock_enforced(uid, false);
 }
 
 /// Locks the sessions again, for someone who got past the lock screen. Not for
@@ -179,6 +198,7 @@ pub async fn relock(uid: u32, db: &Arc<Mutex<Db>>) -> Result<()> {
     }
     let session_ids = db.lock().await.get_all_session_ids(uid)?;
     if !session_ids.is_empty() {
+        crate::dbus::silence_user_media(uid, db).await;
         crate::dbus::lock_sessions(&session_ids).await?;
     }
     Ok(())
@@ -280,6 +300,8 @@ pub async fn execute_lock(
     }
 
     tracing::info!("Locking sessions for uid={uid}: {:?}", session_ids);
+    set_lock_enforced(uid, true);
+    crate::dbus::silence_user_media(uid, db).await;
     crate::dbus::lock_sessions(&session_ids).await?;
 
     if lock_behavior(preserve_tasks) == LockBehavior::PreserveAndRelock {
@@ -321,6 +343,7 @@ pub async fn execute_lock(
         tracing::warn!("Sessions still active after grace period for uid={uid}, terminating");
         crate::dbus::terminate_sessions(&still_active).await?;
     }
+    set_lock_enforced(uid, false);
 
     Ok(true)
 }
@@ -539,6 +562,7 @@ pub async fn handle_midnight(
                         }
                     };
                     if rearm {
+                        set_lock_enforced(uid, false);
                         locked_uids.lock().await.remove(&uid);
                     }
                 });

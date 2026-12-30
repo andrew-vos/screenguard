@@ -474,6 +474,245 @@ pub async fn unlock_sessions(session_ids: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Exit code returned by `--silence-media` when the user's default audio sink was
+/// unmuted prior to locking and has now been muted by ScreenGuard.
+const EXIT_NEWLY_MUTED: i32 = 10;
+
+pub(crate) fn muted_setting_key(uid: u32) -> String {
+    format!("muted_by_agent_uid_{uid}")
+}
+
+/// Bus names on the user's session D-Bus that expose the MPRIS media player interface
+/// (e.g. `org.mpris.MediaPlayer2.firefox.instance_1_42`).
+pub(crate) fn mpris_bus_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    names
+        .into_iter()
+        .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
+        .collect()
+}
+
+/// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@` stdout (`Volume: 0.45` or
+/// `Volume: 0.45 [MUTED]`). Returns `None` if WirePlumber has no sink ready.
+pub(crate) fn parse_wpctl_muted(stdout: &str) -> Option<bool> {
+    let line = stdout.lines().map(str::trim).find(|l| l.starts_with("Volume:"))?;
+    Some(line.contains("[MUTED]"))
+}
+
+/// Parses `LC_ALL=C pactl get-sink-mute @DEFAULT_SINK@` stdout (`Mute: yes` / `Mute: no`).
+pub(crate) fn parse_pactl_muted(stdout: &str) -> Option<bool> {
+    let val = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Mute:"))?
+        .trim();
+    match val {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Pause all MPRIS media players (Firefox video/audio tabs, Spotify, VLC, etc.)
+/// and mute the user's PipeWire/PulseAudio default sink when ScreenGuard locks them.
+/// Records in `agent.db` if we newly muted an unmuted sink so we can restore it on unlock.
+pub async fn silence_user_media(uid: u32, db: &std::sync::Arc<tokio::sync::Mutex<crate::db::Db>>) {
+    let runtime_dir = format!("/run/user/{uid}");
+    if !std::path::Path::new(&runtime_dir).exists() {
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!("Cannot locate agent binary to silence media for uid={uid}: {e}");
+            return;
+        }
+    };
+    let gid = lookup_gid_for_uid(uid).unwrap_or(uid);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::process::Command::new(exe)
+            .arg("--silence-media")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .uid(uid)
+            .gid(gid)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+
+    if let Ok(Ok(status)) = result
+        && status.code() == Some(EXIT_NEWLY_MUTED)
+        && let Err(e) = db.lock().await.set_setting(&muted_setting_key(uid), Some("1"))
+    {
+        tracing::warn!("Failed to record muted audio state for uid={uid}: {e}");
+    }
+}
+
+/// If ScreenGuard previously muted `uid`'s default audio sink during a lock, unmute it
+/// once enforcement is lifted (and clear the marker only after the unmute succeeds).
+pub async fn unsilence_user_media(uid: u32, db: &std::sync::Arc<tokio::sync::Mutex<crate::db::Db>>) {
+    let key = muted_setting_key(uid);
+    let was_muted_by_us = db
+        .lock()
+        .await
+        .get_setting(&key)
+        .ok()
+        .flatten()
+        .is_some();
+    if !was_muted_by_us {
+        return;
+    }
+
+    let runtime_dir = format!("/run/user/{uid}");
+    if !std::path::Path::new(&runtime_dir).exists() {
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!("Cannot locate agent binary to unsilence media for uid={uid}: {e}");
+            return;
+        }
+    };
+    let gid = lookup_gid_for_uid(uid).unwrap_or(uid);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::process::Command::new(exe)
+            .arg("--unsilence-media")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .uid(uid)
+            .gid(gid)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+
+    if matches!(result, Ok(Ok(s)) if s.code() == Some(0)) {
+        tracing::info!("Restored audio sink mute state for uid={uid}");
+        if let Err(e) = db.lock().await.set_setting(&key, None) {
+            tracing::warn!("Failed to clear muted audio state for uid={uid}: {e}");
+        }
+    }
+}
+
+/// Runs as the target user (`--silence-media`): pauses every MPRIS player on the
+/// session bus and mutes the default audio sink via `wpctl` (falling back to `pactl`).
+/// Exit `10` (`EXIT_NEWLY_MUTED`) if the sink was unmuted and we muted it; else `0`.
+pub async fn silence_media_as_current_user() -> i32 {
+    if let Ok(conn) = Connection::session().await
+        && let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&conn).await
+        && let Ok(owned_names) = dbus_proxy.list_names().await
+    {
+        let raw: Vec<&str> = owned_names.iter().map(|n| n.as_str()).collect();
+        for player in mpris_bus_names(raw) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                conn.call_method(
+                    Some(player),
+                    "/org/mpris/MediaPlayer2",
+                    Some("org.mpris.MediaPlayer2.Player"),
+                    "Pause",
+                    &(),
+                ),
+            )
+            .await;
+        }
+    }
+
+    if mute_sink_if_unmuted().await {
+        EXIT_NEWLY_MUTED
+    } else {
+        0
+    }
+}
+
+/// Runs as the target user (`--unsilence-media`): unmutes the default audio sink.
+/// Exit `0` when confirmed unmuted; `1` if the audio server is not ready yet.
+pub async fn unsilence_media_as_current_user() -> i32 {
+    if unmute_sink().await { 0 } else { 1 }
+}
+
+async fn mute_sink_if_unmuted() -> bool {
+    // 1. WirePlumber (wpctl) — default on Fedora Workstation and modern PipeWire desktops.
+    if let Ok(out) = tokio::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .await
+        && out.status.success()
+        && let Some(already_muted) = parse_wpctl_muted(&String::from_utf8_lossy(&out.stdout))
+    {
+        if already_muted {
+            return false;
+        }
+        return tokio::process::Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+    }
+
+    // 2. PulseAudio / pipewire-pulse fallback (pactl).
+    if let Ok(out) = tokio::process::Command::new("pactl")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .output()
+        .await
+        && out.status.success()
+        && let Some(already_muted) = parse_pactl_muted(&String::from_utf8_lossy(&out.stdout))
+    {
+        if already_muted {
+            return false;
+        }
+        return tokio::process::Command::new("pactl")
+            .args(["set-sink-mute", "@DEFAULT_SINK@", "1"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+    }
+
+    false
+}
+
+async fn unmute_sink() -> bool {
+    if let Ok(status) = tokio::process::Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        .status()
+        .await
+        && status.success()
+        && let Ok(out) = tokio::process::Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+            .await
+        && out.status.success()
+        && parse_wpctl_muted(&String::from_utf8_lossy(&out.stdout)) == Some(false)
+    {
+        return true;
+    }
+
+    if let Ok(status) = tokio::process::Command::new("pactl")
+        .args(["set-sink-mute", "@DEFAULT_SINK@", "0"])
+        .status()
+        .await
+        && status.success()
+        && let Ok(out) = tokio::process::Command::new("pactl")
+            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .output()
+            .await
+        && out.status.success()
+        && parse_pactl_muted(&String::from_utf8_lossy(&out.stdout)) == Some(false)
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Whether a systemd unit is done stopping (inactive, failed, or already unloaded).
 async fn unit_stopped(conn: &Connection, systemd: &Systemd1ManagerProxy<'_>, unit: &str) -> bool {
     let Ok(path) = systemd.get_unit(unit).await else { return true };
@@ -953,5 +1192,36 @@ mod tests {
         assert!(!is_cinnamon("KDE"));
         assert!(!is_cinnamon("XFCE"));
         assert!(!is_cinnamon("Hyprland"));
+    }
+
+    #[test]
+    fn filters_mpris_player_bus_names() {
+        let names = [
+            ":1.42",
+            "org.freedesktop.DBus",
+            "org.mpris.MediaPlayer2.firefox.instance_1_98",
+            "org.gnome.Shell",
+            "org.mpris.MediaPlayer2.vlc",
+            "org.mpris.MediaPlayer2",
+        ];
+        assert_eq!(
+            super::mpris_bus_names(names),
+            vec![
+                "org.mpris.MediaPlayer2.firefox.instance_1_98",
+                "org.mpris.MediaPlayer2.vlc",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_wpctl_and_pactl_mute_output() {
+        assert_eq!(super::parse_wpctl_muted("Volume: 0.45\n"), Some(false));
+        assert_eq!(super::parse_wpctl_muted("Volume: 0.45 [MUTED]\n"), Some(true));
+        assert_eq!(super::parse_wpctl_muted(""), None);
+        assert_eq!(super::parse_wpctl_muted("Node not found\n"), None);
+
+        assert_eq!(super::parse_pactl_muted("Mute: no\n"), Some(false));
+        assert_eq!(super::parse_pactl_muted("Mute: yes\n"), Some(true));
+        assert_eq!(super::parse_pactl_muted(""), None);
     }
 }

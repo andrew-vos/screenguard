@@ -7,11 +7,12 @@ cd "$(dirname "$0")/../.."
 exec </dev/null
 
 # Only these functions, cut out of install.sh (sourcing the script would run it).
-for f in write_login_check login_check_line is_login_check_wrapper write_login_check_wrapper add_login_check_line install_login_check remove_login_check; do
+for f in write_login_check login_check_line is_login_check_wrapper write_login_check_wrapper add_login_check_line restore_selinux_context install_login_selinux remove_login_selinux install_login_check remove_login_check; do
     eval "$(sed -n "/^$f() {.*}\$/p;/^$f() {\$/,/^}/p" install.sh)"
     declare -F "$f" >/dev/null || { echo "$f not found in install.sh"; exit 1; }
 done
 eval "$(grep '^LOGIN_CHECK_SERVICES=' install.sh)"
+eval "$(grep '^SELINUX_LOGIN_MODULE=' install.sh)"
 info() { :; }
 warn() { echo "warn: $*"; }
 
@@ -45,7 +46,7 @@ rm "$T/bin/busctl"; printf '#!/bin/sh\nkill -SEGV $$\n' > "$T/bin/busctl"; chmod
 run;                                 check "crashing busctl: gets in"      "0:"  "$code:$out"
 
 # ── the PAM files ────────────────────────────────────────────────────────────
-PAM_DIR=$T/pam PAM_VENDOR_DIR=$T/vendor INSTALL_DIR=$T/inst
+PAM_DIR=$T/pam PAM_VENDOR_DIR=$T/vendor INSTALL_DIR=$T/inst SELINUX_DIR=$T/no-selinux
 mkdir "$PAM_DIR" "$PAM_VENDOR_DIR" "$INSTALL_DIR"
 # Ubuntu's GNOME, SteamOS's KDE, a file with only an include, and autologin
 printf '#%%PAM-1.0\nauth    requisite       pam_nologin.so\n@include common-auth\n@include common-account\n' > "$PAM_DIR/gdm-password"
@@ -109,5 +110,43 @@ check "uninstall removes wrappers"   ""      "$(diff -r "$T/before-vendor" "$PAM
 
 rm "$PAM_DIR"/* "$PAM_VENDOR_DIR"/*
 check "no login screen known: says so" "warn: No supported login screen found: a child with no time left is locked after logging in" "$(install_login_check)"
+
+# ── SELinux (Fedora / RHEL) and gdm-switchable-auth without gdm-fingerprint ──
+SELINUX_DIR=$T/selinux
+mkdir "$SELINUX_DIR"
+SEMOD_STATE=$T/semodules
+RESTORED=$T/restored
+: > "$SEMOD_STATE"
+: > "$RESTORED"
+cat > "$T/bin/semodule" <<EOF
+#!/bin/sh
+case "\$1" in
+    -i)
+        grep -q 'xdm_t unconfined_service_t (dbus (send_msg))' "\$2" || exit 1
+        base=\$(basename "\$2" .cil)
+        grep -qx "\$base" "$SEMOD_STATE" || echo "\$base" >> "$SEMOD_STATE"
+        ;;
+    -l) cat "$SEMOD_STATE" ;;
+    -r) { grep -vx "\$2" "$SEMOD_STATE" || true; } > "$SEMOD_STATE.tmp" && mv "$SEMOD_STATE.tmp" "$SEMOD_STATE" ;;
+    *) exit 2 ;;
+esac
+EOF
+cat > "$T/bin/restorecon" <<EOF
+#!/bin/sh
+for arg in "\$@"; do echo "\$arg" >> "$RESTORED"; done
+EOF
+chmod +x "$T/bin/semodule" "$T/bin/restorecon"
+PATH="$T/bin:$PATH"
+
+printf 'auth substack switchable-auth\n' > "$PAM_VENDOR_DIR/gdm-switchable-auth"
+printf 'auth substack fingerprint-auth\n' > "$PAM_VENDOR_DIR/gdm-fingerprint"
+install_login_check >/dev/null
+check "gdm-switchable-auth gets a wrapper" yes "$([[ -e $PAM_DIR/gdm-switchable-auth ]] && echo yes || echo no)"
+check "gdm-fingerprint is left untouched"  no  "$([[ -e $PAM_DIR/gdm-fingerprint ]] && echo yes || echo no)"
+check "SELinux policy module installed"    "$SELINUX_LOGIN_MODULE" "$(cat "$SEMOD_STATE")"
+check "restorecon ran on script and PAM"   2   "$(wc -l < "$RESTORED" | tr -d ' ')"
+
+remove_login_check >/dev/null
+check "uninstall removes SELinux module"   ""  "$(cat "$SEMOD_STATE")"
 
 [[ $failures -eq 0 ]] && echo "all passed" || { echo "$failures failed"; exit 1; }

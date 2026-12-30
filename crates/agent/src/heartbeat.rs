@@ -14,7 +14,10 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::db::{AgentMode, Db};
 use crate::dbus::{SessionEvent, SessionUsageState, uid_counts_usage};
-use crate::enforcement::{evaluate_enforcement, execute_lock, forget_sign_out, handle_midnight, relock};
+use crate::enforcement::{
+    evaluate_enforcement, execute_lock, forget_sign_out, handle_midnight, is_lock_enforced,
+    relock, set_lock_enforced,
+};
 
 /// The installer run by a remote update (`update_agent`, from the Update button or
 /// auto-update). It replaces the agent and tray, and puts the previous agent back
@@ -97,6 +100,22 @@ fn uid_is_counting(session_states: &SessionStates, uid: u32) -> bool {
     session_states.get(&uid)
         .map(|states| uid_counts_usage(states.values()))
         .unwrap_or(false)
+}
+
+/// Whether a `StateChanged` event means a locked user just bypassed/unlocked the lock
+/// screen (`LockedHint` flipped `true` → `false`) after `execute_lock` already sent the
+/// lock, so we should snap the lock back immediately instead of waiting for the next
+/// 10-second heartbeat.
+///
+/// Require `was_locked == Some(true)` so desktops whose locker never sets `LockedHint`
+/// (staying `Some(false)` while `IdleHint` toggles on mouse movement) don't spam re-locks.
+fn should_relock_on_state_change(
+    was_locked: Option<bool>,
+    now_locked: Option<bool>,
+    uid_armed: bool,
+    lock_enforced: bool,
+) -> bool {
+    uid_armed && lock_enforced && was_locked == Some(true) && now_locked == Some(false)
 }
 
 fn update_usage_timer(
@@ -736,13 +755,80 @@ impl HeartbeatLoop {
             }
             SessionEvent::SessionStarted { uid, session_id } => {
                 let was_counting = uid_is_counting(session_states, uid);
-                let db = self.db.lock().await;
-                let _ = db.upsert_session(uid, &session_id, true);
-                drop(db);
+                let (managed, online) = {
+                    let db = self.db.lock().await;
+                    let _ = db.upsert_session(uid, &session_id, true);
+                    let managed = db.get_managed_uids().unwrap_or_default().contains(&uid);
+                    let online = db.get_agent_mode().ok() == Some(AgentMode::Online);
+                    (managed, online)
+                };
                 session_states.entry(uid).or_default()
                     .insert(session_id, SessionUsageState::default());
                 let is_counting = uid_is_counting(session_states, uid);
                 update_usage_timer(uid, was_counting, is_counting, active_since);
+
+                if !managed {
+                    return;
+                }
+
+                // If a lock is already enforced for this user, lock the new session right away.
+                if self.locked_uids.lock().await.contains(&uid) && is_lock_enforced(uid) {
+                    tracing::info!("Immediate re-lock for uid={uid}: new session started while blocked");
+                    let db = self.db.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = relock(uid, &db).await {
+                            tracing::warn!("Immediate re-lock on session start failed for uid={uid}: {e}");
+                        }
+                    });
+                    return;
+                }
+
+                // Don't wait up to 10s for the next heartbeat tick to evaluate a fresh login.
+                if online {
+                    let session_count = session_states.get(&uid).map_or(1, |s| s.len() as u32);
+                    let user = HeartbeatUser {
+                        local_uid: uid,
+                        active_seconds_since_last: 0,
+                        idle: true,
+                        session_count,
+                    };
+                    if let Err(e) = ws_client::send(&self.outbound_tx, MSG_HEARTBEAT, &Heartbeat { users: vec![user] }).await {
+                        tracing::warn!("Immediate heartbeat on session start failed for uid={uid}: {e}");
+                    }
+                } else if let Ok(action) = evaluate_enforcement(uid, &self.db, false).await {
+                    match action {
+                        EnforceAction::Lock => {
+                            if self.arm_lock(uid).await {
+                                tracing::info!("Immediate offline lock for uid={uid} on session start");
+                                let db = self.db.clone();
+                                let locked_uids = self.locked_uids.clone();
+                                tokio::spawn(async move {
+                                    let rearm = match execute_lock(uid, &db, &locked_uids).await {
+                                        Ok(rearm) => rearm,
+                                        Err(e) => {
+                                            tracing::error!("Offline lock on session start failed for uid={uid}: {e}");
+                                            true
+                                        }
+                                    };
+                                    if rearm {
+                                        set_lock_enforced(uid, false);
+                                        locked_uids.lock().await.remove(&uid);
+                                    }
+                                });
+                            } else {
+                                let db = self.db.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = relock(uid, &db).await {
+                                        tracing::warn!("Offline re-lock on session start failed for uid={uid}: {e}");
+                                    }
+                                });
+                            }
+                        }
+                        EnforceAction::Allow | EnforceAction::Warn => {
+                            self.maybe_unsilence_media(uid).await;
+                        }
+                    }
+                }
             }
             SessionEvent::SessionEnded { uid, session_id } => {
                 let was_counting = uid_is_counting(session_states, uid);
@@ -763,20 +849,35 @@ impl HeartbeatLoop {
                 }
             }
             SessionEvent::StateChanged { uid, session_id, state } => {
-                let known = session_states.get(&uid)
-                    .map(|states| states.contains_key(&session_id))
-                    .unwrap_or(false);
-                if !known {
-                    tracing::debug!("Ignoring state update for ended session uid={uid} session={session_id}");
-                    return;
-                }
+                let prev_locked = match session_states.get(&uid).and_then(|states| states.get(&session_id)) {
+                    Some(prev) => prev.locked,
+                    None => {
+                        tracing::debug!("Ignoring state update for ended session uid={uid} session={session_id}");
+                        return;
+                    }
+                };
                 let was_counting = uid_is_counting(session_states, uid);
                 let db = self.db.lock().await;
                 let _ = db.upsert_session(uid, &session_id, state.idle != Some(false));
                 drop(db);
-                session_states.entry(uid).or_default().insert(session_id, state);
+                if let Some(slot) = session_states.get_mut(&uid).and_then(|s| s.get_mut(&session_id)) {
+                    *slot = state;
+                }
                 let is_counting = uid_is_counting(session_states, uid);
                 update_usage_timer(uid, was_counting, is_counting, active_since);
+
+                let armed = self.locked_uids.lock().await.contains(&uid);
+                if should_relock_on_state_change(prev_locked, state.locked, armed, is_lock_enforced(uid)) {
+                    tracing::info!(
+                        "Immediate re-lock for uid={uid}: session {session_id} unlocked while blocked"
+                    );
+                    let db = self.db.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = relock(uid, &db).await {
+                            tracing::warn!("Immediate re-lock failed for uid={uid}: {e}");
+                        }
+                    });
+                }
             }
             SessionEvent::PrepareForSleep { suspend: true } => {
                 for val in active_since.values_mut() {
@@ -1052,6 +1153,7 @@ impl HeartbeatLoop {
                                     }
                                 };
                                 if rearm {
+                                    set_lock_enforced(uid, false);
                                     locked_uids.lock().await.remove(&uid);
                                 }
                             });
@@ -1071,7 +1173,9 @@ impl HeartbeatLoop {
                         // Warn or Allow: if we locked this uid earlier, unlock the screen now.
                         forget_sign_out(entry.local_uid);
                         self.restart_lock.get_mut().expect("not poisoned").remove(&entry.local_uid);
-                        if self.locked_uids.lock().await.remove(&entry.local_uid) {
+                        let was_locked = self.locked_uids.lock().await.remove(&entry.local_uid);
+                        let logged_in = self.db.lock().await.get_all_session_ids(entry.local_uid).is_ok_and(|s| !s.is_empty());
+                        if was_locked {
                             let uid = entry.local_uid;
                             let db = self.db.clone();
                             tokio::spawn(async move {
@@ -1085,7 +1189,10 @@ impl HeartbeatLoop {
                                         tracing::info!("Unlocked sessions for uid={uid} (time granted)");
                                     }
                                 }
+                                crate::dbus::unsilence_user_media(uid, &db).await;
                             });
+                        } else if logged_in {
+                            self.maybe_unsilence_media(entry.local_uid).await;
                         }
                         if entry.enforce == EnforceAction::Warn {
                             let uid = entry.local_uid;
@@ -1093,7 +1200,6 @@ impl HeartbeatLoop {
                             tracing::warn!("uid={uid} has {remaining} minutes remaining");
                             // nobody to tell before they are logged in (a login
                             // check, #40); telling no one would use the warning up
-                            let logged_in = self.db.lock().await.get_all_session_ids(uid).is_ok_and(|s| !s.is_empty());
                             if logged_in {
                                 self.fire_threshold_notifications(uid, remaining).await;
                             }
@@ -1120,6 +1226,7 @@ impl HeartbeatLoop {
                             }
                         };
                         if rearm {
+                            set_lock_enforced(uid, false);
                             locked_uids.lock().await.remove(&uid);
                         }
                     });
@@ -1205,6 +1312,25 @@ impl HeartbeatLoop {
     async fn arm_lock(&self, uid: u32) -> bool {
         let restart = self.restart_lock.lock().expect("not poisoned").remove(&uid);
         self.locked_uids.lock().await.insert(uid) || restart
+    }
+
+    /// Spawns `--unsilence-media` only when `agent.db` still records that ScreenGuard
+    /// muted `uid`'s default audio sink during an earlier lock.
+    async fn maybe_unsilence_media(&self, uid: u32) {
+        let has_marker = self
+            .db
+            .lock()
+            .await
+            .get_setting(&crate::dbus::muted_setting_key(uid))
+            .ok()
+            .flatten()
+            .is_some();
+        if has_marker {
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                crate::dbus::unsilence_user_media(uid, &db).await;
+            });
+        }
     }
 
     async fn fire_threshold_notifications(&mut self, uid: u32, remaining: i32) {
@@ -1330,6 +1456,7 @@ impl HeartbeatLoop {
                                     }
                                 };
                                 if rearm {
+                                    set_lock_enforced(uid, false);
                                     locked_uids.lock().await.remove(&uid);
                                 }
                             });
@@ -1344,6 +1471,7 @@ impl HeartbeatLoop {
                     }
                     EnforceAction::Warn => {
                         tracing::warn!("uid={uid} is approaching their limit (offline mode)");
+                        self.maybe_unsilence_media(uid).await;
                     }
                     EnforceAction::Allow => {
                         forget_sign_out(uid);
@@ -1359,7 +1487,10 @@ impl HeartbeatLoop {
                                         tracing::warn!("Offline unlock failed for uid={uid}: {e}");
                                     }
                                 }
+                                crate::dbus::unsilence_user_media(uid, &db).await;
                             });
+                        } else {
+                            self.maybe_unsilence_media(uid).await;
                         }
                     }
                 }
@@ -1899,6 +2030,87 @@ mod tests {
             assert_eq!(hb.arm_lock(1000).await, restarts);
             assert!(!hb.arm_lock(1000).await, "only once");
         }
+    }
+
+    #[test]
+    fn relock_on_state_change_only_fires_on_true_to_false_after_lock_is_enforced() {
+        // GNOME / KDE: screen was locked (Some(true)) and just unlocked (Some(false))
+        // while armed and past the pre-lock courtesy warning => immediate re-lock.
+        assert!(should_relock_on_state_change(Some(true), Some(false), true, true));
+
+        // Pre-lock courtesy warning still counting down (lock_enforced = false) => wait.
+        assert!(!should_relock_on_state_change(Some(true), Some(false), true, false));
+
+        // Not armed by agent (user locked and unlocked their own screen) => allow.
+        assert!(!should_relock_on_state_change(Some(true), Some(false), false, false));
+
+        // Window managers whose locker never sets LockedHint (Some(false) -> Some(false)
+        // when IdleHint toggles on mouse movement) => no D-Bus spam.
+        assert!(!should_relock_on_state_change(Some(false), Some(false), true, true));
+        assert!(!should_relock_on_state_change(None, Some(false), true, true));
+
+        // Transitioning into locked state => nothing to re-lock.
+        assert!(!should_relock_on_state_change(Some(false), Some(true), true, true));
+    }
+
+    #[tokio::test]
+    async fn session_started_while_online_immediately_sends_heartbeat() {
+        let (hb, mut sent) = test_loop();
+        hb.db.lock().await.set_agent_mode(AgentMode::Online).unwrap();
+        let mut session_states: SessionStates = HashMap::new();
+        let mut active_since: HashMap<u32, Option<Instant>> = HashMap::new();
+
+        hb.handle_session_event(
+            SessionEvent::SessionStarted { uid: 1000, session_id: "c1".into() },
+            &mut session_states,
+            &mut active_since,
+        )
+        .await;
+
+        let msg = sent.try_recv().expect("immediate heartbeat sent on SessionStarted");
+        assert_eq!(msg.msg_type, MSG_HEARTBEAT);
+        let hb_msg: Heartbeat = msg.parse_payload().unwrap();
+        assert_eq!(hb_msg.users.len(), 1);
+        assert_eq!(hb_msg.users[0].local_uid, 1000);
+        assert_eq!(hb_msg.users[0].session_count, 1);
+
+        // Unmanaged user (uid 2000) does not trigger an immediate heartbeat.
+        hb.handle_session_event(
+            SessionEvent::SessionStarted { uid: 2000, session_id: "c2".into() },
+            &mut session_states,
+            &mut active_since,
+        )
+        .await;
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn session_started_while_offline_and_blocked_immediately_arms_lock() {
+        let (hb, _sent) = test_loop();
+        let blocked = UserConfig {
+            parent_lock: Some(common::models::ParentLock { until: None }),
+            lockout_grace_minutes: 5,
+            ..user_config(1000)
+        };
+        {
+            let db = hb.db.lock().await;
+            db.apply_config_push(&[blocked]).unwrap();
+            db.set_agent_mode(AgentMode::Offline).unwrap();
+        }
+        let mut session_states: SessionStates = HashMap::new();
+        let mut active_since: HashMap<u32, Option<Instant>> = HashMap::new();
+
+        hb.handle_session_event(
+            SessionEvent::SessionStarted { uid: 1000, session_id: "c1".into() },
+            &mut session_states,
+            &mut active_since,
+        )
+        .await;
+
+        assert!(
+            hb.locked_uids.lock().await.contains(&1000),
+            "offline blocked user must be armed for lock immediately on SessionStarted"
+        );
     }
 }
 
